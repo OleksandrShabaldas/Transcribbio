@@ -36,7 +36,12 @@ class _JobState:
     message: str = ""
     result: Optional[ProcessResult] = None
     error: Optional[str] = None
+    cancelled: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class JobCancelled(Exception):
+    """Raised inside a running job when the user pressed Stop."""
 
 
 def _to_transcription_response(tr: TranscriptionResult, snr_db: float, denoised: bool) -> TranscriptionResponse:
@@ -88,6 +93,22 @@ class JobManager:
                 message=st.message, result=st.result, error=st.error,
             )
 
+    def cancel(self, job_id: str) -> bool:
+        """Ask a queued/running job to stop. Takes effect at the next progress tick (a few seconds)."""
+        st = self._jobs.get(job_id)
+        if not st:
+            return False
+        with st.lock:
+            if st.state in ("done", "error", "cancelled"):
+                return False
+            st.cancelled = True
+        return True
+
+    def _check_cancel(self, job_id: str) -> None:
+        st = self._jobs.get(job_id)
+        if st and st.cancelled:
+            raise JobCancelled()
+
     def _set(self, job_id: str, **kw) -> None:
         st = self._jobs.get(job_id)
         if not st:
@@ -98,6 +119,7 @@ class JobManager:
 
     def _run(self, job_id: str, req: ProcessRequest) -> None:
         try:
+            self._check_cancel(job_id)
             self._set(job_id, state="running", stage="preprocess", fraction=0.02, message="Preparing audio")
             pre = preprocess(
                 req.path,
@@ -106,7 +128,10 @@ class JobManager:
                 force_denoise=req.denoise,
             )
 
+            self._check_cancel(job_id)
+
             def stt_progress(frac: float, msg: str) -> None:
+                self._check_cancel(job_id)
                 self._set(job_id, stage="transcribe", fraction=0.10 + frac * 0.50, message=msg)
 
             self._set(job_id, stage="transcribe", fraction=0.10, message="Transcribing")
@@ -162,6 +187,9 @@ class JobManager:
             )
             self._set(job_id, state="done", stage="done", fraction=1.0, message="Complete", result=result)
             log.info("Job %s complete", job_id)
+        except JobCancelled:
+            log.info("Job %s cancelled", job_id)
+            self._set(job_id, state="cancelled", stage="cancelled", message="Stopped")
         except Exception as e:  # noqa: BLE001 - surface any failure to the client
             log.exception("Job %s failed", job_id)
             self._set(job_id, state="error", message="Failed", error=str(e))

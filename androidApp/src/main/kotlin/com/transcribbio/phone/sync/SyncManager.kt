@@ -22,7 +22,7 @@ import kotlinx.coroutines.sync.withLock
 sealed interface SyncUiState {
     data object Idle : SyncUiState
     data object Discovering : SyncUiState
-    data class Uploading(val current: Int, val total: Int, val fraction: Float) : SyncUiState
+    data class Uploading(val current: Int, val total: Int, val fraction: Float, val recId: String? = null, val viaCloud: Boolean = false) : SyncUiState
     data class Error(val message: String) : SyncUiState
     data class Done(val desktopName: String, val uploaded: Int, val atMillis: Long) : SyncUiState
 }
@@ -84,7 +84,7 @@ class SyncManager(
         var uploaded = 0
         var failed = 0
         pending.forEachIndexed { i, rec ->
-            _state.value = SyncUiState.Uploading(i + 1, pending.size, 0f)
+            _state.value = SyncUiState.Uploading(i + 1, pending.size, 0f, rec.id)
             val file = store.audioFile(rec)
             if (!file.exists()) {
                 store.setError(rec.id, "recording file missing")
@@ -93,7 +93,7 @@ class SyncManager(
             runCatching {
                 client.uploadRecording(
                     ep.host, ep.port, token, rec.title, rec.language, rec.createdAtMillis, file, rec.id,
-                ) { f -> _state.value = SyncUiState.Uploading(i + 1, pending.size, f) }
+                ) { f -> _state.value = SyncUiState.Uploading(i + 1, pending.size, f, rec.id) }
             }.onSuccess {
                 store.markUploaded(rec.id, it.lectureId); uploaded++
             }.onFailure {
@@ -179,10 +179,11 @@ class SyncManager(
                 _state.value = SyncUiState.Error("Google Drive needs reconnecting — open Settings ▸ Cloud relay.")
                 return false
             }
-            _state.value = SyncUiState.Uploading(i + 1, pending.size, 0f)
+            _state.value = SyncUiState.Uploading(i + 1, pending.size, 0f, rec.id, viaCloud = true)
+            store.clearError(rec.id)
             runCatching {
                 drive.upload(token, rec, file, onSession = { store.setDriveSession(rec.id, it) }) { f ->
-                    _state.value = SyncUiState.Uploading(i + 1, pending.size, f)
+                    _state.value = SyncUiState.Uploading(i + 1, pending.size, f, rec.id, viaCloud = true)
                 }
             }.onSuccess { fileId ->
                 store.markUploadedToCloud(rec.id, fileId); uploaded++

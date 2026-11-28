@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -171,10 +172,13 @@ private fun DetailHeader(state: AppState, lecture: Lecture, busy: Set<String>, e
                     }
                 }
             }
-            if (lecture.status != LectureStatus.DONE &&
-                lecture.status != LectureStatus.TRANSCRIBING &&
-                lecture.status != LectureStatus.CORRECTING
-            ) {
+            if (isProcessing(lecture.status)) {
+                // One button, always in the same place: stops the run, or leaves the queue.
+                OutlinedButton(onClick = { state.stopProcessing(lecture.id) }) {
+                    Icon(Icons.Default.Stop, null, Modifier.size(18.dp))
+                    Text(if (lecture.status == LectureStatus.QUEUED) "  Remove from queue" else "  Stop")
+                }
+            } else if (lecture.status != LectureStatus.DONE) {
                 Button(onClick = { state.processLecture(lecture.id) }) {
                     Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
                     Text(if (lecture.status == LectureStatus.ERROR) "  Retry" else "  Transcribe")
@@ -227,13 +231,23 @@ private fun NotProcessedYet(state: AppState, lecture: Lecture) {
                 Text("This lecture hasn't been transcribed yet.",
                     style = MaterialTheme.typography.titleMedium)
             }
-            Button(onClick = { state.processLecture(lecture.id) }) {
-                Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
-                Text(if (lecture.status == LectureStatus.ERROR) "  Retry" else "  Transcribe now")
+            if (isProcessing(lecture.status)) {
+                Text(if (lecture.status == LectureStatus.QUEUED) "Waiting in the transcription queue…" else "Transcribing…",
+                    style = MaterialTheme.typography.titleMedium)
+            } else {
+                Button(onClick = { state.processLecture(lecture.id) }) {
+                    Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
+                    Text(if (lecture.status == LectureStatus.ERROR) "  Retry" else "  Transcribe now")
+                }
             }
         }
     }
 }
+
+/** True while a lecture is waiting in the queue or being processed. */
+internal fun isProcessing(status: LectureStatus) = status == LectureStatus.QUEUED ||
+    status == LectureStatus.PREPROCESSING || status == LectureStatus.TRANSCRIBING ||
+    status == LectureStatus.CORRECTING || status == LectureStatus.GENERATING
 
 @Composable
 private fun TranscriptTab(transcript: Transcript, correcting: Boolean, onCorrect: () -> Unit) {

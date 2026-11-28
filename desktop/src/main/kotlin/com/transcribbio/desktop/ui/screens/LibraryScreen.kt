@@ -14,6 +14,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
@@ -25,6 +29,7 @@ import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -48,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.transcribbio.desktop.drive.DriveState
 import com.transcribbio.desktop.processing.ProcessingProgress
 import com.transcribbio.desktop.ui.AppState
 import com.transcribbio.desktop.ui.components.ConfirmDialog
@@ -106,6 +112,13 @@ fun LibraryScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("Your lectures", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+            val drive by state.driveInbox.state.collectAsState()
+            (drive as? DriveState.Connected)?.let { d ->
+                IconButton(onClick = { state.driveInbox.checkNow() }, enabled = !d.checking) {
+                    if (d.checking) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Default.Refresh, "Check Google Drive for new recordings")
+                }
+            }
             OutlinedButton(onClick = onImport) {
                 Icon(Icons.Default.UploadFile, null, Modifier.size(18.dp))
                 Text("  Import audio")
@@ -115,6 +128,8 @@ fun LibraryScreen(
                 Text("  Record")
             }
         }
+
+        IncomingPanel(state)
 
         if (lectures.isEmpty()) {
             EmptyLibrary(onRecord, onImport)
@@ -178,6 +193,8 @@ fun LibraryScreen(
                         snippet = hit.snippet,
                         progress = progress[hit.lecture.id],
                         onClick = { onOpen(hit.lecture.id) },
+                        onTranscribe = { state.processLecture(hit.lecture.id) },
+                        onStop = { state.stopProcessing(hit.lecture.id) },
                         onRename = { renaming = hit.lecture },
                         onGroup = { grouping = hit.lecture },
                         onDelete = { deleting = hit.lecture },
@@ -210,6 +227,47 @@ fun LibraryScreen(
     removingGroup?.let { g ->
         ConfirmDialog("Remove group “$g”?", "Its lectures stay in your library, just without a group.", "Remove group",
             onDismiss = { removingGroup = null }) { state.removeGroup(g); groupFilter = null; removingGroup = null }
+    }
+}
+
+/** Recordings the phone left in Google Drive that this PC is downloading, with live progress. */
+@Composable
+private fun IncomingPanel(state: AppState) {
+    val incoming by state.driveInbox.incoming.collectAsState()
+    val drive by state.driveInbox.state.collectAsState()
+    val error = (drive as? DriveState.Connected)?.lastError
+    if (incoming.isEmpty() && error == null) return
+    Card(
+        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (incoming.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.CloudDownload, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                    Text("  Incoming from your phone (${incoming.size})", style = MaterialTheme.typography.titleSmall)
+                }
+            }
+            incoming.forEach { f ->
+                Column {
+                    Text(f.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    when {
+                        f.error != null -> Text("Failed: ${f.error} — will retry", style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.error)
+                        f.downloading -> {
+                            LinearProgressIndicator(progress = { f.fraction }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+                            Text("Downloading ${(f.fraction * 100).toInt()}% · ${f.downloadedBytes / 1_000_000} / ${f.sizeBytes / 1_000_000} MB",
+                                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        }
+                        else -> Text("Waiting to download", style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (error != null && incoming.isEmpty()) {
+                Text("Google Drive: $error", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
+            }
+        }
     }
 }
 
@@ -249,6 +307,8 @@ private fun LectureRow(
     snippet: AnnotatedString?,
     progress: ProcessingProgress?,
     onClick: () -> Unit,
+    onTranscribe: () -> Unit,
+    onStop: () -> Unit,
     onRename: () -> Unit,
     onGroup: () -> Unit,
     onDelete: () -> Unit,
@@ -277,6 +337,16 @@ private fun LectureRow(
                     }
                 }
                 StatusChip(lecture.status)
+                // Same slot, same size: Transcribe ↔ Stop never shifts the row layout.
+                if (isProcessing(lecture.status)) {
+                    IconButton(onClick = onStop) {
+                        Icon(Icons.Default.Stop, if (lecture.status == LectureStatus.QUEUED) "Remove from queue" else "Stop")
+                    }
+                } else if (lecture.status != LectureStatus.DONE) {
+                    IconButton(onClick = onTranscribe) {
+                        Icon(Icons.Default.PlayArrow, if (lecture.status == LectureStatus.ERROR) "Retry" else "Transcribe")
+                    }
+                }
                 Box {
                     IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.MoreVert, "More options") }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {

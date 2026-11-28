@@ -57,6 +57,10 @@ class SidecarClient(
     suspend fun jobStatus(jobId: String): JobStatusDto =
         http.get(url("/jobs/$jobId")) { auth() }.body()
 
+    suspend fun cancelJob(jobId: String) {
+        http.post(url("/jobs/$jobId/cancel")) { auth() }
+    }
+
     suspend fun transcribe(req: TranscribeRequestDto): TranscriptionResponseDto =
         http.post(url("/transcribe")) {
             auth(); contentType(ContentType.Application.Json); setBody(req)

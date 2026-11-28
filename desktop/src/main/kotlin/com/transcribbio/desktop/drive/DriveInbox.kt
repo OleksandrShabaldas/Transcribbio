@@ -36,6 +36,18 @@ sealed interface DriveState {
     data class Failed(val message: String) : DriveState
 }
 
+/** A recording sitting in the Drive mailbox that this PC is fetching (or about to). */
+data class IncomingFile(
+    val fileId: String,
+    val title: String,
+    val sizeBytes: Long,
+    val downloadedBytes: Long = 0,
+    val downloading: Boolean = false,
+    val error: String? = null,
+) {
+    val fraction: Float get() = if (sizeBytes > 0) (downloadedBytes.toFloat() / sizeBytes).coerceIn(0f, 1f) else 0f
+}
+
 /**
  * The desktop end of the cloud relay: every minute, looks in the app's hidden Google Drive
  * folder for recordings the phone dropped there, imports each into the library (which starts
@@ -68,6 +80,14 @@ class DriveInbox(
     private val _state = MutableStateFlow(initialState())
     val state: StateFlow<DriveState> = _state.asStateFlow()
 
+    /** Recordings waiting in Drive / being downloaded right now, so the UI can show progress. */
+    private val _incoming = MutableStateFlow<List<IncomingFile>>(emptyList())
+    val incoming: StateFlow<List<IncomingFile>> = _incoming.asStateFlow()
+
+    private fun updateIncoming(fileId: String, transform: (IncomingFile) -> IncomingFile) {
+        _incoming.value = _incoming.value.map { if (it.fileId == fileId) transform(it) else it }
+    }
+
     /** Drive files already imported but not yet deleted (delete failed) — never import twice. */
     private val importedFile = dataDir.resolve("drive-imported.txt").toFile()
     private val imported: MutableSet<String> =
@@ -92,7 +112,7 @@ class DriveInbox(
             delay(5_000) // let the app finish starting
             while (isActive) {
                 if (configProvider().driveRefreshToken.isNotBlank()) check()
-                delay(60_000)
+                delay(20_000)
             }
         }
     }
@@ -146,12 +166,34 @@ class DriveInbox(
         var picked = prev?.pickedUp ?: 0
         try {
             val token = auth.accessToken(c, cfg.driveRefreshToken)
-            for (item in drive.list(token)) {
+            val items = drive.list(token)
+            // Show everything that's waiting immediately, before any download starts.
+            _incoming.value = items.filter { it.fileId !in imported }
+                .map { IncomingFile(it.fileId, it.meta.title, it.size) }
+            for (item in items) {
                 if (item.fileId !in imported) {
                     val ext = item.meta.fileExt.filter { it.isLetterOrDigit() }.ifBlank { "m4a" }
                     val tmp = dataDir.resolve("updates").resolve("drive-${item.fileId}.$ext").toFile()
                     tmp.parentFile.mkdirs()
-                    FileOutputStream(tmp).use { out -> drive.download(token, item.fileId) { buf, n -> out.write(buf, 0, n) } }
+                    updateIncoming(item.fileId) { it.copy(downloading = true, downloadedBytes = 0, error = null) }
+                    try {
+                        var got = 0L
+                        var lastPublish = 0L
+                        FileOutputStream(tmp).use { out ->
+                            drive.download(token, item.fileId) { buf, n ->
+                                out.write(buf, 0, n)
+                                got += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastPublish > 200) {
+                                    lastPublish = now
+                                    updateIncoming(item.fileId) { it.copy(downloadedBytes = got) }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        updateIncoming(item.fileId) { it.copy(downloading = false, error = e.message ?: "Download failed") }
+                        throw e
+                    }
                     val lecture = tmp.inputStream().use {
                         repo.saveUpload(it, "audio.$ext", item.meta.title, item.meta.language,
                             "${item.meta.source} (via Google Drive)", item.meta.recordedAtMillis, item.meta.recId)
@@ -160,8 +202,10 @@ class DriveInbox(
                     imported += item.fileId
                     persistImported()
                     picked++
+                    _incoming.value = _incoming.value.filterNot { it.fileId == item.fileId }
                     onImported(lecture.id)
                 }
+                _incoming.value = _incoming.value.filterNot { it.fileId == item.fileId }
                 drive.delete(token, item.fileId) // only after the recording is safely in the library
                 imported -= item.fileId
                 persistImported()
@@ -171,6 +215,7 @@ class DriveInbox(
                 repo.findBySourceRecording(note.recId)?.let { repo.rename(it.id, note.title) }
                 drive.delete(token, note.fileId)
             }
+            _incoming.value = emptyList()
             _state.value = DriveState.Connected(account, System.currentTimeMillis(), false, picked, null)
         } catch (e: AuthException) {
             if (e.revoked) updateConfig { it.copy(driveRefreshToken = "") }

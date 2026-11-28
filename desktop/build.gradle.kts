@@ -65,7 +65,7 @@ compose.desktop {
             // A single .exe installer — installs like normal Windows software.
             targetFormats(TargetFormat.Exe)
             packageName = "Transcribbio"
-            packageVersion = "1.0.9"
+            packageVersion = "1.0.10"
             description = "Personal Slovak lecture transcription & study-material generator"
             vendor = "Transcribbio"
 

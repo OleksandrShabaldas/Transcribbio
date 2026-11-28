@@ -151,7 +151,9 @@ fun HomeScreen() {
                 Text("On this phone", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             }
             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(recordings, key = { it.id }) { rec -> RecordingRow(rec) }
+                items(recordings, key = { it.id }) { rec ->
+                    RecordingRow(rec, (syncState as? SyncUiState.Uploading)?.takeIf { it.recId == rec.id })
+                }
             }
         }
     }
@@ -166,19 +168,23 @@ private fun SyncStatusRow(state: SyncUiState, onSync: () -> Unit) {
             val (icon, text) = when (state) {
                 is SyncUiState.Idle -> Icons.Default.Cloud to "Ready to sync"
                 is SyncUiState.Discovering -> Icons.Default.Sync to "Looking for your desktop…"
-                is SyncUiState.Uploading -> Icons.Default.Sync to "Uploading ${state.current}/${state.total}…"
+                is SyncUiState.Uploading -> Icons.Default.Sync to
+                    "Uploading ${state.current}/${state.total} · ${(state.fraction * 100).toInt()}%"
                 is SyncUiState.Error -> Icons.Default.Cloud to state.message
                 is SyncUiState.Done -> Icons.Default.CloudDone to "Synced to ${state.desktopName}"
             }
             Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
             Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-            TextButton(onClick = onSync) { Text("Sync now") }
+            val busy = state is SyncUiState.Uploading || state is SyncUiState.Discovering
+            TextButton(onClick = onSync, enabled = !busy) {
+                Text(when (state) { is SyncUiState.Error -> "Retry"; is SyncUiState.Done, SyncUiState.Idle -> "Check now"; else -> "Syncing…" })
+            }
         }
     }
 }
 
 @Composable
-private fun RecordingRow(rec: PendingRecording) {
+private fun RecordingRow(rec: PendingRecording, uploading: SyncUiState.Uploading?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var menuOpen by remember { mutableStateOf(false) }
@@ -204,12 +210,29 @@ private fun RecordingRow(rec: PendingRecording) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 when {
+                    uploading != null -> {
+                        LinearProgressIndicator(
+                            progress = { uploading.fraction.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp, end = 10.dp),
+                        )
+                        Text(
+                            (if (uploading.viaCloud) "Uploading to Google Drive " else "Uploading to your PC ") +
+                                "${(uploading.fraction * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     rec.uploaded -> Text("Synced", style = MaterialTheme.typography.labelLarge,
                         color = Color(0xFF16A34A))
                     rec.inCloud -> Text("In Google Drive — your PC will pick it up",
                         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                    rec.error != null -> Text("Waiting to sync — ${rec.error}",
-                        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
+                    rec.error != null -> {
+                        Text("Upload failed — ${rec.error}", style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        TextButton(onClick = {
+                            AppGraph.store.clearError(rec.id)
+                            AppGraph.sync.requestSync(context, userAsked = true)
+                        }) { Text("Retry now") }
+                    }
                     else -> Text("Waiting to sync", style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary)
                 }

@@ -15,7 +15,12 @@ import com.transcribbio.shared.model.StudyMaterialKind
 import com.transcribbio.shared.model.Transcript
 import com.transcribbio.shared.model.TranscriptSegment
 import com.transcribbio.shared.model.Word
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +33,7 @@ data class ProcessingProgress(
 )
 
 class ProcessingOrchestrator(
+    private val scope: CoroutineScope,
     private val sidecar: SidecarManager,
     private val repo: LibraryRepository,
     private val configProvider: () -> com.transcribbio.desktop.core.AppConfig,
@@ -86,18 +92,117 @@ class ProcessingOrchestrator(
         else -> LectureStatus.QUEUED
     }
 
-    /** Run the full pipeline (transcribe + correct + auto-materials) for a lecture. */
-    suspend fun process(lectureId: String) {
+    // ── Transcription queue ──
+    // Lectures are transcribed strictly one at a time, in the order they were requested.
+    private val queueLock = Any()
+    private val waiting = ArrayDeque<String>()
+    private val _queue = MutableStateFlow<List<String>>(emptyList())
+    /** Ids waiting for their turn (not including the one running), in order. */
+    val queue: StateFlow<List<String>> = _queue.asStateFlow()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var runningId: String? = null
+    @Volatile private var runningJobId: String? = null
+    @Volatile private var stopRequested = false
+    private var worker: Job? = null
+
+    /** Is this lecture queued or being processed right now? */
+    fun isActive(lectureId: String): Boolean =
+        synchronized(queueLock) { lectureId == runningId || lectureId in waiting }
+
+    /** Add a lecture to the end of the queue. Ignored if it's already queued or running. */
+    fun enqueue(lectureId: String) {
+        val lecture = repo.get(lectureId) ?: return
+        if (isActive(lectureId)) return
+        // Save the status first so the worker's own status updates can never be overwritten by it.
+        repo.save(lecture.copy(status = LectureStatus.QUEUED, errorMessage = null))
+        synchronized(queueLock) {
+            if (lectureId == runningId || lectureId in waiting) return
+            waiting.addLast(lectureId)
+            publishQueue()
+        }
+        refreshQueuedProgress()
+        ensureWorker()
+        wake.trySend(Unit)
+    }
+
+    /** Stop a running transcription, or take a waiting lecture out of the queue. */
+    suspend fun cancel(lectureId: String) {
+        var wasRunning = false
+        synchronized(queueLock) {
+            if (lectureId == runningId) {
+                wasRunning = true
+                stopRequested = true
+            } else if (waiting.remove(lectureId)) {
+                publishQueue()
+            } else return
+        }
+        if (wasRunning) {
+            // The job notices at its next progress tick; show feedback immediately.
+            setProgress(ProcessingProgress(lectureId, LectureStatus.TRANSCRIBING, 0.0, "Stopping…"))
+            runningJobId?.let { id -> runCatching { sidecar.client?.cancelJob(id) } }
+        } else {
+            resetToIdle(lectureId)
+            clearProgress(lectureId)
+            refreshQueuedProgress()
+        }
+    }
+
+    private fun publishQueue() { _queue.value = waiting.toList() }
+
+    private fun refreshQueuedProgress() {
+        val snapshot = synchronized(queueLock) { waiting.toList() }
+        snapshot.forEachIndexed { i, id ->
+            setProgress(ProcessingProgress(id, LectureStatus.QUEUED, 0.0,
+                if (i == 0) "Next in line" else "Waiting · ${i + 1} in line"))
+        }
+    }
+
+    private fun resetToIdle(lectureId: String) {
+        repo.get(lectureId)?.let {
+            repo.save(it.copy(
+                status = if (it.transcript != null) LectureStatus.DONE else LectureStatus.RECORDED,
+                errorMessage = null,
+            ))
+        }
+    }
+
+    private fun ensureWorker() {
+        if (worker?.isActive == true) return
+        worker = scope.launch {
+            while (true) {
+                val next = synchronized(queueLock) {
+                    waiting.removeFirstOrNull()?.also {
+                        runningId = it; stopRequested = false; runningJobId = null; publishQueue()
+                    }
+                }
+                if (next == null) { wake.receive(); continue }
+                refreshQueuedProgress()
+                try {
+                    // The engine may still be starting; wait for it (the user can Stop meanwhile).
+                    while (sidecar.client == null && !stopRequested) {
+                        setProgress(ProcessingProgress(next, LectureStatus.QUEUED, 0.0, "Waiting for the engine to start"))
+                        delay(1000)
+                    }
+                    if (stopRequested) { resetToIdle(next); clearProgress(next) } else process(next)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failLecture(next, e.message ?: "Processing failed"); clearProgress(next)
+                } finally {
+                    synchronized(queueLock) { runningId = null; runningJobId = null; stopRequested = false }
+                }
+            }
+        }
+    }
+
+    /** Run the full pipeline (transcribe + correct + auto-materials) for one lecture. */
+    private suspend fun process(lectureId: String) {
         val client = sidecar.client ?: run {
             failLecture(lectureId, "Engine is not ready")
             return
         }
-        var lecture = repo.get(lectureId) ?: return
+        val lecture = repo.get(lectureId) ?: return
         val config = configProvider()
-
-        lecture = lecture.copy(status = LectureStatus.QUEUED, errorMessage = null)
-        repo.save(lecture)
-        setProgress(ProcessingProgress(lectureId, LectureStatus.QUEUED, 0.0, "Queued"))
 
         val req = ProcessRequestDto(
             path = repo.audioPath(lecture).toAbsolutePath().toString(),
@@ -108,14 +213,22 @@ class ProcessingOrchestrator(
 
         try {
             val jobId = client.submitJob(req).jobId
+            runningJobId = jobId
+            // A Stop pressed while we were submitting.
+            if (stopRequested) runCatching { client.cancelJob(jobId) }
             while (true) {
                 val st = client.jobStatus(jobId)
                 val status = stageToStatus(st.stage)
-                setProgress(ProcessingProgress(lectureId, status, st.fraction, st.message))
+                if (!stopRequested) setProgress(ProcessingProgress(lectureId, status, st.fraction, st.message))
                 if (repo.get(lectureId)?.status != status && st.state == "running") {
                     repo.get(lectureId)?.let { repo.save(it.copy(status = status)) }
                 }
                 when (st.state) {
+                    "cancelled" -> {
+                        resetToIdle(lectureId)
+                        clearProgress(lectureId)
+                        return
+                    }
                     "done" -> {
                         applyResult(lectureId, st.result!!)
                         clearProgress(lectureId)

@@ -121,6 +121,12 @@ class RecordingStore(context: Context) {
         persist()
     }
 
+    fun clearError(id: String) {
+        if (_items.value.none { it.id == id && it.error != null }) return
+        _items.value = _items.value.map { if (it.id == id) it.copy(error = null) else it }
+        persist()
+    }
+
     fun remove(id: String) {
         _items.value.firstOrNull { it.id == id }?.let { audioFile(it).delete() }
         _items.value = _items.value.filterNot { it.id == id }

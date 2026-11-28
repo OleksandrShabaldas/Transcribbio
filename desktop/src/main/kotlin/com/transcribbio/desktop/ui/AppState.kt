@@ -45,7 +45,7 @@ sealed interface LlmTestUi {
     data class Failed(val message: String) : LlmTestUi
 }
 
-private const val APP_VERSION = "1.0.9"
+private const val APP_VERSION = "1.0.10"
 
 class AppState {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -97,7 +97,7 @@ class AppState {
         _config = MutableStateFlow(loaded)
         config = _config.asStateFlow()
         repo = LibraryRepository(env)
-        orchestrator = ProcessingOrchestrator(sidecar, repo) { _config.value }
+        orchestrator = ProcessingOrchestrator(scope, sidecar, repo) { _config.value }
 
         // Ensure a stable sync identity + pairing token (generated once, persisted).
         var cfg = _config.value
@@ -116,6 +116,14 @@ class AppState {
         updater = DesktopUpdater(APP_VERSION, env.dataDir.toFile(), scope)
 
         repo.loadAll()
+        // Anything still marked "in progress" was interrupted by the app closing: make it
+        // transcribable again instead of leaving a lecture stuck with no button.
+        repo.lectures.value.filter {
+            it.status in setOf(LectureStatus.QUEUED, LectureStatus.PREPROCESSING, LectureStatus.TRANSCRIBING,
+                LectureStatus.CORRECTING, LectureStatus.GENERATING, LectureStatus.UPLOADING)
+        }.forEach {
+            repo.save(it.copy(status = if (it.transcript != null) LectureStatus.DONE else LectureStatus.RECORDED))
+        }
         scope.launch { sidecar.start(_config.value) }
         if (cfg.syncEnabled) syncServer.start()
         driveInbox.start()
@@ -165,13 +173,13 @@ class AppState {
     }
 
     // ── Processing ──
-    fun processLecture(id: String) = scope.launch { orchestrator.process(id) }
+    /** Add a lecture to the transcription queue (one at a time, in order). */
+    fun processLecture(id: String) = orchestrator.enqueue(id)
 
-    private fun maybeProcess(id: String) {
-        if (sidecar.state.value is SidecarState.Ready) {
-            processLecture(id)
-        }
-    }
+    /** Stop the running transcription, or remove a lecture from the queue. */
+    fun stopProcessing(id: String) { scope.launch { orchestrator.cancel(id) } }
+
+    private fun maybeProcess(id: String) = orchestrator.enqueue(id)
 
     fun generateMaterial(id: String, kind: StudyMaterialKind) =
         scope.launch { orchestrator.generateMaterial(id, kind) }
