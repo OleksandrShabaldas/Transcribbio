@@ -168,7 +168,14 @@ class SidecarManager(
     fun stop() {
         client?.close()
         client = null
-        process?.let { p -> runCatching { if (p.isAlive) p.destroy() } }
+        // Kill the whole tree right away (Windows has no graceful SIGTERM for console children,
+        // and an orphaned engine would keep holding the GPU, its port and files in the install dir).
+        process?.let { p ->
+            runCatching {
+                p.toHandle().descendants().forEach { it.destroyForcibly() }
+                if (p.isAlive) p.destroyForcibly()
+            }
+        }
         process = null
         if (_state.value !is SidecarState.Failed) _state.value = SidecarState.Stopped
     }

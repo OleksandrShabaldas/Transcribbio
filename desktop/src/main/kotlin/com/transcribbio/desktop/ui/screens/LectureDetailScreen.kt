@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -252,7 +253,6 @@ internal fun isProcessing(status: LectureStatus) = status == LectureStatus.QUEUE
 @Composable
 private fun TranscriptTab(transcript: Transcript, correcting: Boolean, onCorrect: () -> Unit) {
     var showRaw by remember { mutableStateOf(false) }
-    val scroll = rememberScrollState()
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
     val shownText = if (showRaw || transcript.cleanText == null) transcript.rawText else transcript.cleanText!!
@@ -284,29 +284,52 @@ private fun TranscriptTab(transcript: Transcript, correcting: Boolean, onCorrect
             }
         }
         Spacer(Modifier.height(10.dp))
-        SelectionContainer(Modifier.verticalScroll(scroll)) {
-            if (showRaw || transcript.cleanText == null) {
-                Text(buildRawAnnotated(transcript), style = MaterialTheme.typography.bodyLarge)
-            } else {
-                Text(transcript.cleanText!!, style = MaterialTheme.typography.bodyLarge)
+        // A 90-minute lecture is tens of thousands of words. Laying that out as one Text (and
+        // rebuilding it on every progress tick) made the whole window lag, so the text is split
+        // into paragraphs once, cached, and only the visible ones are laid out.
+        val highlight = MaterialTheme.colorScheme.errorContainer
+        val raw = showRaw || transcript.cleanText == null
+        val paragraphs = remember(transcript, raw, highlight) {
+            if (raw) rawParagraphs(transcript, highlight)
+            else transcript.cleanText!!.split(Regex("""\n\s*\n""")).flatMap { splitLong(it) }.map { AnnotatedString(it.trim()) }
+                .filter { it.isNotEmpty() }
+        }
+        SelectionContainer {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(paragraphs.size) { i -> Text(paragraphs[i], style = MaterialTheme.typography.bodyLarge) }
             }
         }
     }
 }
 
-@Composable
-private fun buildRawAnnotated(transcript: Transcript): AnnotatedString = buildAnnotatedString {
-    val highlight = MaterialTheme.colorScheme.errorContainer
-    if (transcript.segments.isEmpty()) {
-        append(transcript.rawText); return@buildAnnotatedString
+/** Split very long blocks (Whisper/LLM output often has no blank lines) at sentence ends. */
+private fun splitLong(text: String, target: Int = 900): List<String> {
+    if (text.length <= target) return listOf(text)
+    val out = mutableListOf<String>()
+    val sb = StringBuilder()
+    for (sentence in text.split(Regex("""(?<=[.!?…])\s+"""))) {
+        if (sb.isNotEmpty() && sb.length + sentence.length > target) { out += sb.toString(); sb.clear() }
+        if (sb.isNotEmpty()) sb.append(' ')
+        sb.append(sentence)
     }
-    transcript.segments.forEachIndexed { i, seg ->
-        if (seg.lowConfidence) {
-            pushStyle(SpanStyle(background = highlight))
-            append(seg.text)
-            pop()
-        } else append(seg.text)
-        if (i != transcript.segments.lastIndex) append(" ")
+    if (sb.isNotEmpty()) out += sb.toString()
+    // No sentence punctuation at all (possible in raw Whisper output): hard-split so a single
+    // paragraph can never be the whole lecture again.
+    return out.flatMap { if (it.length > target * 3) it.chunked(target) else listOf(it) }
+}
+
+/** Raw transcript as paragraphs of ~12 segments, low-confidence segments highlighted. */
+private fun rawParagraphs(transcript: Transcript, highlight: androidx.compose.ui.graphics.Color): List<AnnotatedString> {
+    if (transcript.segments.isEmpty()) return splitLong(transcript.rawText).map { AnnotatedString(it) }
+    return transcript.segments.chunked(12).map { chunk ->
+        buildAnnotatedString {
+            chunk.forEachIndexed { i, seg ->
+                if (i > 0) append(" ")
+                if (seg.lowConfidence) {
+                    pushStyle(SpanStyle(background = highlight)); append(seg.text.trim()); pop()
+                } else append(seg.text.trim())
+            }
+        }
     }
 }
 

@@ -1,5 +1,8 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
+/** Single source of the desktop version (must match APP_VERSION in AppState.kt — checked below). */
+val appVersion = "1.0.11"
+
 plugins {
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.serialization)
@@ -65,7 +68,7 @@ compose.desktop {
             // A single .exe installer — installs like normal Windows software.
             targetFormats(TargetFormat.Exe)
             packageName = "Transcribbio"
-            packageVersion = "1.0.10"
+            packageVersion = appVersion
             description = "Personal Slovak lecture transcription & study-material generator"
             vendor = "Transcribbio"
 
@@ -105,3 +108,37 @@ tasks.matching {
         it.name == "createDistributable" ||
         it.name == "createReleaseDistributable"
 }.configureEach { dependsOn(copySidecarResources) }
+
+// ── Release payloads ──
+// The in-place update payload MUST come from a fresh release app-image. packageReleaseExe builds
+// its own temporary image and does not refresh main-release/app, so zipping that folder by hand
+// can ship a stale build (1.0.10 shipped 1.0.9's jars that way). This task rebuilds it first and
+// refuses to zip an image whose version doesn't match.
+val packageReleaseAppZip by tasks.registering(Zip::class) {
+    group = "distribution"
+    description = "Builds the in-place update payload Transcribbio-desktop-<ver>-app.zip"
+    dependsOn("createReleaseDistributable")
+    val imageApp = layout.buildDirectory.dir("compose/binaries/main-release/app/Transcribbio/app")
+    from(imageApp) { into("app") }
+    archiveFileName.set("Transcribbio-desktop-$appVersion-app.zip")
+    destinationDirectory.set(layout.buildDirectory.dir("release"))
+    doFirst {
+        val state = imageApp.get().file(".jpackage.xml").asFile.readText()
+        check("<app-version>$appVersion</app-version>" in state) {
+            "Release app-image is not $appVersion (.jpackage.xml: $state)"
+        }
+        val src = file("src/main/kotlin/com/transcribbio/desktop/ui/AppState.kt").readText()
+        check("APP_VERSION = \"$appVersion\"" in src) { "APP_VERSION in AppState.kt is not $appVersion" }
+    }
+}
+
+/** Full installer + update payload, both named for GitHub Releases, in build/release. */
+val packageDesktopRelease by tasks.registering(Copy::class) {
+    group = "distribution"
+    dependsOn("packageReleaseExe", packageReleaseAppZip)
+    from(layout.buildDirectory.dir("compose/binaries/main-release/exe")) {
+        include("Transcribbio-$appVersion.exe")
+        rename { "Transcribbio-desktop-$appVersion-windows.exe" }
+    }
+    into(layout.buildDirectory.dir("release"))
+}

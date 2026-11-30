@@ -45,10 +45,6 @@ fun App(
     var showRecord by remember { mutableStateOf(false) }
     val micAvailable = remember { state.micAvailable() }
 
-    val recording by state.recorder.recording.collectAsState()
-    val elapsed by state.recorder.elapsedMs.collectAsState()
-    val level by state.recorder.level.collectAsState()
-
     Scaffold(
         topBar = {
             TopAppBar(
@@ -97,6 +93,11 @@ fun App(
     }
 
     if (showRecord) {
+        // Collected here, not at the top: the mic level ticks many times a second and must only
+        // recompose the dialog, not the whole window.
+        val recording by state.recorder.recording.collectAsState()
+        val elapsed by state.recorder.elapsedMs.collectAsState()
+        val level by state.recorder.level.collectAsState()
         RecordDialog(
             recording = recording,
             elapsedMs = elapsed,

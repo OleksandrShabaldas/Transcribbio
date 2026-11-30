@@ -3,6 +3,8 @@ package com.transcribbio.desktop
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
@@ -23,9 +25,23 @@ fun main() = application {
     val appState = remember { AppState() }
     val themeMode by appState.themeMode.collectAsState()
     val windowState = rememberWindowState(width = 1120.dp, height = 780.dp)
+    var closing by remember { mutableStateOf(false) }
 
     Window(
-        onCloseRequest = { appState.shutdown(); exitApplication() },
+        onCloseRequest = {
+            // Close instantly from the user's point of view: hide the window now, clean up in the
+            // background, and never let a stuck step keep a ghost process alive.
+            if (!closing) {
+                closing = true
+                Thread({
+                    Thread({ Thread.sleep(3_000); Runtime.getRuntime().halt(0) }, "exit-watchdog")
+                        .apply { isDaemon = true }.start()
+                    runCatching { appState.shutdown() }
+                    Runtime.getRuntime().halt(0)
+                }, "shutdown").start()
+            }
+        },
+        visible = !closing,
         title = "Transcribbio",
         state = windowState,
     ) {

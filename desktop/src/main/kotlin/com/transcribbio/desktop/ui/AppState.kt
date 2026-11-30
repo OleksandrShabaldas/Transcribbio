@@ -23,7 +23,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers.IO
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.time.LocalDateTime
@@ -45,7 +47,7 @@ sealed interface LlmTestUi {
     data class Failed(val message: String) : LlmTestUi
 }
 
-private const val APP_VERSION = "1.0.10"
+private const val APP_VERSION = "1.0.11"
 
 class AppState {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -113,7 +115,7 @@ class AppState {
         syncServer = SyncServer(repo, { _config.value }, APP_VERSION) { id -> maybeProcess(id) }
         driveInbox = DriveInbox(scope, env.dataDir, repo, { _config.value }, ::updateConfig,
             onImported = { id -> maybeProcess(id) })
-        updater = DesktopUpdater(APP_VERSION, env.dataDir.toFile(), scope)
+        updater = DesktopUpdater(APP_VERSION, env.dataDir.toFile(), scope, beforeExit = { shutdown() })
 
         repo.loadAll()
         // Anything still marked "in progress" was interrupted by the app closing: make it
@@ -210,16 +212,18 @@ class AppState {
     val aiQueued: StateFlow<Set<String>> = _aiQueued.asStateFlow()
 
     // ── Groups ──
-    fun setLectureGroup(id: String, group: String?) = repo.setGroup(id, group)
-    fun renameGroup(from: String, to: String) = repo.renameGroup(from, to)
-    fun removeGroup(name: String) = repo.renameGroup(name, null)
+    // These rewrite lecture.json files (transcripts with word timings can be megabytes):
+    // do it off the UI thread so clicks never hitch.
+    fun setLectureGroup(id: String, group: String?) { scope.launch(IO) { repo.setGroup(id, group) } }
+    fun renameGroup(from: String, to: String) { scope.launch(IO) { repo.renameGroup(from, to) } }
+    fun removeGroup(name: String) { scope.launch(IO) { repo.renameGroup(name, null) } }
 
     fun deleteLecture(id: String) {
         repo.delete(id)
         if (_screen.value == Screen.Detail(id)) back()
     }
 
-    fun renameLecture(id: String, title: String) = repo.rename(id, title)
+    fun renameLecture(id: String, title: String) { scope.launch(IO) { repo.rename(id, title) } }
 
     // ── Settings ──
     fun saveSettings(draft: AppConfig) {
@@ -283,10 +287,13 @@ class AppState {
         if (!_config.value.firstRunComplete) saveSettings(_config.value.copy(firstRunComplete = true))
     }
 
+    /** Fast cleanup on exit: kill the engine first (it holds the GPU and files in the install
+     *  dir), then the rest. Each step is guarded so one slow/failed step can't block the others. */
     fun shutdown() {
-        recorder.stop()
-        syncServer.stop()
-        sidecar.stop()
+        runCatching { sidecar.stop() }
+        runCatching { recorder.stop() }
+        runCatching { syncServer.stop() }
+        scope.cancel()
     }
 
     private fun defaultTitle(): String =

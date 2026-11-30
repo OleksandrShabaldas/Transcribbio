@@ -151,9 +151,13 @@ class SyncServer(
     fun stop() {
         watchJob?.cancel()
         watchJob = null
-        runCatching { jmdns?.unregisterAllServices(); jmdns?.close() }
+        // JmDNS sends "goodbye" announcements and waits for them (seconds). Never block on it:
+        // do it on a daemon thread, which simply dies if the app exits first.
+        jmdns?.let { j ->
+            Thread({ runCatching { j.unregisterAllServices(); j.close() } }, "mdns-close").apply { isDaemon = true }.start()
+        }
         jmdns = null
-        runCatching { server?.stop(500, 1000) }
+        runCatching { server?.stop(0, 300) }
         server = null
         _state.value = SyncServerState.Stopped
     }

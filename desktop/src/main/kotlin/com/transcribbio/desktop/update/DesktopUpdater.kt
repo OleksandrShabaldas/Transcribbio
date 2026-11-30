@@ -44,6 +44,9 @@ class DesktopUpdater(
     private val currentVersion: String,
     private val dataDir: File,
     private val scope: CoroutineScope,
+    /** Stop child processes (the ML engine) before the app exits for an update — otherwise the
+     *  orphaned engine keeps running with its working directory inside <install>/app. */
+    private val beforeExit: () -> Unit = {},
 ) {
     private val _status = MutableStateFlow<UpdateStatus>(UpdateStatus.Idle)
     val status: StateFlow<UpdateStatus> = _status.asStateFlow()
@@ -63,6 +66,7 @@ class DesktopUpdater(
     private var pendingAppZip: GithubAsset? = null
     private var downloadedFile: File? = null
     private var downloadedIsAppZip = false
+    private var downloadedVersion: String? = null
 
     fun checkOnLaunch() { scope.launch { runCatching { check() } } }
     fun checkManually() { scope.launch { runCatching { check() } } }
@@ -105,6 +109,7 @@ class DesktopUpdater(
                 }
                 downloadedFile = target
                 downloadedIsAppZip = useAppZip
+                downloadedVersion = version
                 _status.value = UpdateStatus.Downloaded(version)
             } catch (e: Exception) {
                 _status.value = UpdateStatus.Error(e.message ?: "Download failed")
@@ -126,6 +131,7 @@ class DesktopUpdater(
     private fun runInstaller(exe: File) {
         try {
             ProcessBuilder(exe.absolutePath).start()
+            runCatching { beforeExit() }
             exitProcess(0)
         } catch (e: Exception) {
             runCatching { Desktop.getDesktop().open(exe.parentFile) }
@@ -146,6 +152,18 @@ class DesktopUpdater(
             staging.mkdirs()
             extractZip(zip, staging) // -> staging/app/...
             val newApp = File(staging, "app").takeIf { it.isDirectory } ?: staging
+            // Never swap in a payload that isn't the version we advertised: restarting into the
+            // same old build would just offer the same update again, forever.
+            val payloadVersion = File(newApp, ".jpackage.xml").takeIf { it.exists() }?.readText()
+                ?.let { Regex("<app-version>([^<]+)</app-version>").find(it)?.groupValues?.get(1)?.trim() }
+            val expected = downloadedVersion
+            if (expected != null && payloadVersion != null && payloadVersion != expected) {
+                staging.deleteRecursively()
+                zip.delete()
+                _status.value = UpdateStatus.Error("The $expected update package actually contains version " +
+                    "$payloadVersion. Download the full installer from the releases page instead.")
+                return
+            }
             val script = writeSwapScript(
                 stagingApp = newApp,
                 installAppDir = File(installDir, "app"),
@@ -153,9 +171,11 @@ class DesktopUpdater(
                 staging = staging,
             )
             ProcessBuilder(
-                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File",
                 script.absolutePath, ProcessHandle.current().pid().toString(),
             ).start()
+            runCatching { beforeExit() }
+            zip.delete() // a stale payload must never be re-applied
             exitProcess(0)
         } catch (e: Exception) {
             _status.value = UpdateStatus.Error("Update failed: ${e.message}")
@@ -185,12 +205,16 @@ class DesktopUpdater(
 
     private fun writeSwapScript(stagingApp: File, installAppDir: File, launcher: File, staging: File): File {
         val script = Files.createTempFile("transcribbio-update", ".ps1").toFile()
+        val log = File(updatesDir, "update.log")
         script.writeText(
             """
             param([int]${'$'}procId)
+            ${'$'}log = "${log.absolutePath}"
+            "[${'$'}(Get-Date -Format s)] waiting for app (pid ${'$'}procId) to exit" | Out-File ${'$'}log -Encoding utf8
             try { Wait-Process -Id ${'$'}procId -Timeout 120 } catch {}
             Start-Sleep -Seconds 1
-            robocopy "${stagingApp.absolutePath}" "${installAppDir.absolutePath}" /MIR /NFL /NDL /NJH /NJS /R:3 /W:2 | Out-Null
+            robocopy "${stagingApp.absolutePath}" "${installAppDir.absolutePath}" /MIR /NFL /NDL /NJH /NJS /R:5 /W:2 | Out-File ${'$'}log -Append -Encoding utf8
+            "robocopy exit code: ${'$'}LASTEXITCODE (0-7 = ok, 8+ = failed)" | Out-File ${'$'}log -Append -Encoding utf8
             Start-Sleep -Seconds 1
             Start-Process "${launcher.absolutePath}"
             Remove-Item -Recurse -Force "${staging.absolutePath}" -ErrorAction SilentlyContinue
