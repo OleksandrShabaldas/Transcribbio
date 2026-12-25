@@ -61,6 +61,7 @@ import com.transcribbio.desktop.ui.AppState
 import com.transcribbio.desktop.ui.Screen
 import kotlinx.coroutines.delay
 import com.transcribbio.desktop.ui.components.MarkdownText
+import com.transcribbio.desktop.ui.util.exportFileName
 import com.transcribbio.desktop.ui.util.formatDuration
 import com.transcribbio.desktop.ui.util.languageLabel
 import com.transcribbio.shared.model.Flashcard
@@ -120,9 +121,9 @@ fun LectureDetailScreen(
         Box(Modifier.fillMaxSize().padding(24.dp)) {
             when (tab) {
                 0 -> TranscriptTab(lecture.transcript!!, busy.contains("${lecture.id}:correct")) { state.reCorrect(lecture.id) }
-                1 -> MaterialTab(state, lecture, StudyMaterialKind.SUMMARY, busy, errors)
-                2 -> MaterialTab(state, lecture, StudyMaterialKind.NOTES, busy, errors)
-                3 -> MaterialTab(state, lecture, StudyMaterialKind.TAKEAWAYS, busy, errors)
+                1 -> MaterialTab(state, lecture, StudyMaterialKind.SUMMARY, busy, errors, pickSaveFile)
+                2 -> MaterialTab(state, lecture, StudyMaterialKind.NOTES, busy, errors, pickSaveFile)
+                3 -> MaterialTab(state, lecture, StudyMaterialKind.TAKEAWAYS, busy, errors, pickSaveFile)
                 4 -> FlashcardsTab(state, lecture, busy, errors, pickSaveFile)
             }
         }
@@ -334,19 +335,66 @@ private fun rawParagraphs(transcript: Transcript, highlight: androidx.compose.ui
 }
 
 @Composable
-private fun MaterialTab(state: AppState, lecture: Lecture, kind: StudyMaterialKind, busy: Set<String>, errors: Map<String, String>) {
+private fun MaterialTab(state: AppState, lecture: Lecture, kind: StudyMaterialKind, busy: Set<String>, errors: Map<String, String>, pickSaveFile: (String) -> Path?) {
     val material = lecture.materials[kind]
     val key = "${lecture.id}:${kind.api}"
     val isBusy = busy.contains(key)
-    val scroll = rememberScrollState()
     when {
-        material?.markdown != null -> Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
-            MarkdownText(material.markdown!!)
-            Spacer(Modifier.height(8.dp))
-            ProviderNote(material.provider) { state.generateMaterial(lecture.id, kind) }
-        }
+        material?.markdown != null -> MaterialDocument(
+            label = kind.name.lowercase().replaceFirstChar { it.uppercase() },
+            markdown = material.markdown!!,
+            provider = material.provider,
+            onSave = { text ->
+                pickSaveFile(exportFileName(lecture.title, "${kind.api}.md"))?.let { Files.writeString(it, text) } != null
+            },
+            onRegenerate = { state.generateMaterial(lecture.id, kind) },
+        )
         else -> GeneratePrompt(kind.name.lowercase(), isBusy, errors[key],
             onOpenSettings = { state.navigate(Screen.Settings) }) { state.generateMaterial(lecture.id, kind) }
+    }
+}
+
+/** Generated notes with copy / download pinned above the scrolling text. [onSave] returns false if cancelled. */
+@Composable
+internal fun MaterialDocument(
+    label: String,
+    markdown: String,
+    provider: String,
+    onSave: (String) -> Boolean,
+    onRegenerate: () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    var saved by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
+    LaunchedEffect(saved) { if (saved) { delay(1500); saved = false } }
+    Column(Modifier.fillMaxSize()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = { clipboard.setText(AnnotatedString(markdown)); copied = true }) {
+                Icon(Icons.Default.ContentCopy, null, Modifier.size(18.dp))
+                Text(if (copied) "  Copied!" else "  Copy")
+            }
+            TextButton(onClick = {
+                saveError = null
+                runCatching { onSave(markdown) }
+                    .onSuccess { if (it) saved = true }
+                    .onFailure { saveError = "Couldn't save the file. Check that it isn't open in another app, or pick another folder." }
+            }) {
+                Icon(Icons.Default.Download, null, Modifier.size(18.dp))
+                Text(if (saved) "  Saved!" else "  Download")
+            }
+        }
+        saveError?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+        }
+        Spacer(Modifier.height(10.dp))
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            MarkdownText(markdown)
+            Spacer(Modifier.height(8.dp))
+            ProviderNote(provider, onRegenerate)
+        }
     }
 }
 
@@ -367,7 +415,7 @@ private fun FlashcardsTab(state: AppState, lecture: Lecture, busy: Set<String>, 
             Text("${cards.size} flashcards", style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f))
             OutlinedButton(onClick = {
-                pickSaveFile("${lecture.title}-flashcards.csv")?.let { writeAnkiCsv(it, cards) }
+                pickSaveFile(exportFileName(lecture.title, "flashcards.csv"))?.let { writeAnkiCsv(it, cards) }
             }) {
                 Icon(Icons.Default.Download, null, Modifier.size(18.dp)); Text("  Export for Anki")
             }

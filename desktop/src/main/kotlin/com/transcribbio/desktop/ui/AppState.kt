@@ -47,7 +47,7 @@ sealed interface LlmTestUi {
     data class Failed(val message: String) : LlmTestUi
 }
 
-private const val APP_VERSION = "1.0.11"
+private const val APP_VERSION = "1.0.12"
 
 class AppState {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

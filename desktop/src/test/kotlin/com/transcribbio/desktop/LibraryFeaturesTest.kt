@@ -6,6 +6,7 @@ import com.transcribbio.desktop.core.AppEnvironment
 import com.transcribbio.desktop.data.LibraryRepository
 import com.transcribbio.desktop.drive.DriveInbox
 import com.transcribbio.desktop.ui.util.LectureSearch
+import com.transcribbio.desktop.ui.util.exportFileName
 import com.transcribbio.shared.drive.DriveApi
 import com.transcribbio.shared.drive.RelayRecording
 import com.transcribbio.shared.model.Lecture
@@ -47,6 +48,14 @@ class LibraryFeaturesTest {
         val snip = LectureSearch.search(items, "mitochondriach", Color.Yellow).single().snippet!!
         val hl = snip.spanStyles.single()
         assertEquals("mitochondriách", snip.text.substring(hl.start, hl.end), "highlights the original (accented) text")
+    }
+
+    @Test
+    fun exportFileNamesAreSafeOnWindows() {
+        assertEquals("Genetika – úvod-notes.md", exportFileName("Genetika – úvod", "notes.md"))
+        assertEquals("DNA_ čo_ 1_2-notes.md", exportFileName("DNA: čo? 1/2", "notes.md"))
+        assertEquals("Lecture-notes.md", exportFileName("   ", "notes.md"))
+        assertEquals("x".repeat(79) + "-notes.md", exportFileName("x".repeat(79) + "🧬 long", "notes.md"), "never splits an emoji")
     }
 
     @Test

@@ -39,3 +39,10 @@ fun languageLabel(code: String): String = when (code.lowercase()) {
     "auto" -> "Auto-detect"
     else -> code
 }
+
+/** "Genetika – úvod-notes.md": the lecture title made safe for a Windows file name. */
+fun exportFileName(title: String, suffix: String): String {
+    val base = title.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(80)
+        .trimEnd { it.isHighSurrogate() || it.isWhitespace() }.ifBlank { "Lecture" }
+    return "$base-$suffix"
+}

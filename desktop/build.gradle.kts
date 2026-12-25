@@ -1,7 +1,7 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
 /** Single source of the desktop version (must match APP_VERSION in AppState.kt — checked below). */
-val appVersion = "1.0.11"
+val appVersion = "1.0.12"
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
